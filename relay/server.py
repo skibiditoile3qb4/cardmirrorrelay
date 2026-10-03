@@ -35,6 +35,17 @@ MAX_UPDATES_PER_PAGE = 200
 MAX_STREAMS_PER_ROOM = 10
 ROOM_IDLE_GC = timedelta(days=2)
 
+# Presence (online status lights). Ephemeral, in-memory, same pattern as
+# the _streams / _room_streams dicts below — not durable, resets on
+# restart, and only tracks a single relay process. Keyed by a
+# caller-supplied display name, lowercased/trimmed; plugins can't see
+# CardMirror's internal contact IDs, so name text is the only identity
+# this has to work with.
+PRESENCE_GREEN_SECONDS = 60           # heartbeat within this -> "online"
+PRESENCE_YELLOW_SECONDS = 24 * 3600   # heartbeat within this -> "away"
+PRESENCE_MAX_NAMES_PER_QUERY = 50
+PRESENCE_ENTRY_GC = timedelta(days=30)  # drop entries untouched this long
+
 MONGODB_URI = os.getenv("MONGODB_URI")
 if not MONGODB_URI:
     raise RuntimeError("MONGODB_URI environment variable is required")
@@ -85,6 +96,9 @@ def _push_to_streams(recipient: str, message: dict) -> None:
 
 _room_streams: dict[str, dict["asyncio.Queue[dict]", Optional[str]]] = {}
 
+_presence: dict[str, datetime] = {}  # normalized name -> last-seen (UTC)
+_presence_lock = threading.Lock()
+
 
 def _push_to_room(room_id: str, frame: dict, skip_sid: Optional[str] = None) -> None:
     queues = _room_streams.get(room_id)
@@ -115,6 +129,14 @@ def _sweep_rooms() -> None:
             )
 
 
+def _sweep_presence() -> None:
+    cutoff = datetime.utcnow() - PRESENCE_ENTRY_GC
+    with _presence_lock:
+        stale = [name for name, seen in _presence.items() if seen < cutoff]
+        for name in stale:
+            _presence.pop(name, None)
+
+
 def _sweeper_loop() -> None:
     while True:
         time.sleep(300)
@@ -122,6 +144,10 @@ def _sweeper_loop() -> None:
             _sweep_rooms()
         except Exception as e:
             logger.warning("[relay] sweep error: %s", e)
+        try:
+            _sweep_presence()
+        except Exception as e:
+            logger.warning("[relay] presence sweep error: %s", e)
 
 
 @asynccontextmanager
@@ -349,6 +375,65 @@ async def stream_messages(
 def delete_message(msg_id: str) -> Response:
     messages_col.delete_one({"_id": msg_id})
     return Response(status_code=204)
+
+
+def _normalize_presence_name(name: str) -> str:
+    return " ".join(name.strip().lower().split())
+
+
+def _presence_status(seen: Optional[datetime]) -> Optional[str]:
+    if seen is None:
+        return None
+    age = (datetime.utcnow() - seen).total_seconds()
+    if age < PRESENCE_GREEN_SECONDS:
+        return "green"
+    if age < PRESENCE_YELLOW_SECONDS:
+        return "yellow"
+    return "red"
+
+
+@app.post(
+    "/relay/presence/heartbeat",
+    status_code=202,
+    dependencies=[Depends(require_relay_token)],
+)
+async def post_presence_heartbeat(request: Request) -> JSONResponse:
+    raw = await request.body()
+    try:
+        payload = json.loads(raw) if raw else {}
+    except Exception:
+        raise HTTPException(400, "invalid json")
+    name = payload.get("name") if isinstance(payload, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(400, "missing name")
+    key = _normalize_presence_name(name)
+    if not key or len(key) > 128:
+        raise HTTPException(400, "invalid name")
+    with _presence_lock:
+        _presence[key] = datetime.utcnow()
+    return JSONResponse({}, status_code=202)
+
+
+@app.get("/relay/presence", dependencies=[Depends(require_relay_token)])
+def get_presence(
+    names: str = Query(..., min_length=1),
+) -> JSONResponse:
+    requested = [
+        _normalize_presence_name(n) for n in names.split(",") if n.strip()
+    ]
+    requested = requested[:PRESENCE_MAX_NAMES_PER_QUERY]
+    with _presence_lock:
+        snapshot = {name: _presence.get(name) for name in requested}
+    results: dict[str, dict] = {}
+    for name, seen in snapshot.items():
+        status = _presence_status(seen)
+        if status is None:
+            continue  # no record at all: omit, so the plugin adds no dot
+        results[name] = {
+            "status": status,
+            "lastSeenMs": _epoch_ms(seen),
+        }
+    return JSONResponse({"results": results}, status_code=200)
 
 
 def _room_or_error(room_id: str) -> dict:
