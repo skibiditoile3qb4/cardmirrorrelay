@@ -214,7 +214,7 @@ def relay_health() -> dict:
     return {"ok": True}
 
 
-_DEFAULT_PLUGIN_ALLOWLIST = "shreerammodi/ebb,shreerammodi/cardmirror-ebb-plugin"
+_DEFAULT_PLUGIN_ALLOWLIST = "shreerammodi/ebb,shreerammodi/cardmirror-ebb-plugin,jacobwilki01/cardmirror-flow-plugin"
 
 
 @app.get("/relay/plugin-allowlist")
