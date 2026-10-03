@@ -99,6 +99,38 @@ _room_streams: dict[str, dict["asyncio.Queue[dict]", Optional[str]]] = {}
 _presence: dict[str, datetime] = {}  # normalized name -> last-seen (UTC)
 _presence_lock = threading.Lock()
 
+# Connection-based presence: piggybacks on the /relay/stream SSE connection
+# that stock CardMirror already keeps open per recipient_code whenever
+# "Enable collaboration" is on — no plugin needed on the broadcasting side.
+# A live entry in _presence_conn_count means "currently connected" (green).
+# _presence_last_seen is refreshed on connect, on every heartbeat tick, on
+# every delivered message, and on disconnect, so it still gives a useful
+# yellow/red falloff after the stream closes.
+_presence_conn_count: dict[str, int] = {}
+_presence_last_seen: dict[str, datetime] = {}
+
+
+def _mark_code_connected(code: str) -> None:
+    with _presence_lock:
+        _presence_conn_count[code] = _presence_conn_count.get(code, 0) + 1
+        _presence_last_seen[code] = datetime.utcnow()
+
+
+def _mark_code_active(code: str) -> None:
+    with _presence_lock:
+        if code in _presence_last_seen or code in _presence_conn_count:
+            _presence_last_seen[code] = datetime.utcnow()
+
+
+def _mark_code_disconnected(code: str) -> None:
+    with _presence_lock:
+        count = _presence_conn_count.get(code, 0) - 1
+        if count <= 0:
+            _presence_conn_count.pop(code, None)
+        else:
+            _presence_conn_count[code] = count
+        _presence_last_seen[code] = datetime.utcnow()
+
 
 def _push_to_room(room_id: str, frame: dict, skip_sid: Optional[str] = None) -> None:
     queues = _room_streams.get(room_id)
@@ -135,6 +167,16 @@ def _sweep_presence() -> None:
         stale = [name for name, seen in _presence.items() if seen < cutoff]
         for name in stale:
             _presence.pop(name, None)
+        # Only drop code-based entries that are both disconnected AND stale;
+        # never drop one with an active connection count.
+        stale_codes = [
+            code
+            for code, seen in _presence_last_seen.items()
+            if seen < cutoff and _presence_conn_count.get(code, 0) <= 0
+        ]
+        for code in stale_codes:
+            _presence_last_seen.pop(code, None)
+            _presence_conn_count.pop(code, None)
 
 
 def _sweeper_loop() -> None:
@@ -339,6 +381,7 @@ async def stream_messages(
 ) -> StreamingResponse:
     queue: "asyncio.Queue[dict]" = asyncio.Queue(maxsize=STREAM_QUEUE_MAX)
     _streams.setdefault(recipient, set()).add(queue)
+    _mark_code_connected(recipient)
 
     async def gen() -> AsyncIterator[str]:
         try:
@@ -350,8 +393,10 @@ async def stream_messages(
                     message = await asyncio.wait_for(
                         queue.get(), timeout=HEARTBEAT_SECONDS
                     )
+                    _mark_code_active(recipient)
                     yield f"data: {json.dumps(message, separators=(',', ':'))}\n\n"
                 except asyncio.TimeoutError:
+                    _mark_code_active(recipient)
                     yield ": hb\n\n"
         finally:
             peers = _streams.get(recipient)
@@ -359,6 +404,7 @@ async def stream_messages(
                 peers.discard(queue)
                 if not peers:
                     _streams.pop(recipient, None)
+            _mark_code_disconnected(recipient)
 
     return StreamingResponse(
         gen(),
@@ -433,6 +479,37 @@ def get_presence(
             "status": status,
             "lastSeenMs": _epoch_ms(seen),
         }
+    return JSONResponse({"results": results}, status_code=200)
+
+
+def _presence_by_code_status(code: str) -> Optional[dict]:
+    with _presence_lock:
+        count = _presence_conn_count.get(code, 0)
+        seen = _presence_last_seen.get(code)
+    if count > 0:
+        return {"status": "green", "lastSeenMs": _epoch_ms(datetime.utcnow())}
+    if seen is None:
+        return None
+    age = (datetime.utcnow() - seen).total_seconds()
+    status = "yellow" if age < PRESENCE_YELLOW_SECONDS else "red"
+    return {"status": status, "lastSeenMs": _epoch_ms(seen)}
+
+
+@app.get("/relay/presence-by-code", dependencies=[Depends(require_relay_token)])
+def get_presence_by_code(
+    codes: str = Query(..., min_length=1),
+) -> JSONResponse:
+    """Presence derived from the existing /relay/stream connection that
+    stock CardMirror already opens per recipient_code when collaboration
+    is enabled — no plugin required on the broadcasting side. 'codes' is
+    each contact's recipient/pairing code, comma-separated."""
+    requested = [c.strip() for c in codes.split(",") if c.strip()]
+    requested = requested[:PRESENCE_MAX_NAMES_PER_QUERY]
+    results: dict[str, dict] = {}
+    for code in requested:
+        r = _presence_by_code_status(code)
+        if r is not None:
+            results[code] = r
     return JSONResponse({"results": results}, status_code=200)
 
 
